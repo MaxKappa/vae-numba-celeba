@@ -1,0 +1,12 @@
+% generato da vae_numba.ipynb
+\multicolumn{9}{l}{\emph{batch 128}} \\
+Reparameterization & PyTorch & 8 & 0,206 & 0,007 & 57 & 0,25 & 0,12 & 8 \\
+ & Numba & 2 & 0,298 & 0,003 & 125 & 0,12 & 0,00 & 2 \\
+Loss (BCE + KL) & PyTorch & 27 & 0,478 & 0,081 & 391 & 12,00 & 0,06 & 22 \\
+ & Numba & 3 & 0,355 & 0,026 & 1\,240 & 6,13 & 0,00 & 6 \\
+\addlinespace
+\multicolumn{9}{l}{\emph{batch 1024}} \\
+Reparameterization & PyTorch & 8 & 0,205 & 0,011 & 278 & 2,00 & 1,00 & 8 \\
+ & Numba & 2 & 0,296 & 0,005 & 636 & 1,00 & 0,00 & 2 \\
+Loss (BCE + KL) & PyTorch & 28 & 2,523 & 2,513 & 101 & 96,00 & 0,50 & 24 \\
+ & Numba & 3 & 0,641 & 0,636 & 401 & 49,00 & 0,00 & 6 \\

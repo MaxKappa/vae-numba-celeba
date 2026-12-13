@@ -1,0 +1,17 @@
+# dataset e cache: troppo grandi per GitHub (vedi README)
+data/
+results/
+
+# Python e Jupyter
+__pycache__/
+.ipynb_checkpoints/
+
+# file di compilazione LaTeX (il PDF finale è relazione.pdf)
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.synctex.gz
+report/main.pdf
+
+.DS_Store

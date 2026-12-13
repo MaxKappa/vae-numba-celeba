@@ -1,0 +1,245 @@
+% !TeX spellcheck = it_IT
+% Compilare dalla cartella report/ con: pdflatex main.tex (due volte).
+% Numeri, tabelle e figure sono prodotti da ../vae_numba.ipynb in generated/ e figures/.
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[italian]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+% numeri generati dal notebook
+\newif\ifdati
+\IfFileExists{generated/numbers.tex}{\datitrue\input{generated/numbers.tex}}{\datifalse}
+\newcommand{\val}[1]{\ifcsname val@#1\endcsname\csname val@#1\endcsname\else\textbf{\textcolor{red}{??}}\fi}
+% righe di tabella generate: \@@input è la primitiva (espandibile), così una riga può iniziare con \multicolumn
+\makeatletter
+\newcommand{\righe}[2]{\ifdati\@@input generated/#1 \else\multicolumn{#2}{c}{\emph{dati non ancora generati: eseguire il notebook}}\\\fi}
+\makeatother
+\newcommand{\figura}[2]{\IfFileExists{figures/#1}{\includegraphics[width=#2]{figures/#1}}%
+  {\fbox{\parbox[c][2.5cm][c]{#2}{\centering\small figura \texttt{\detokenize{#1}} non ancora generata}}}}
+
+\lstset{language=Python, basicstyle=\ttfamily\footnotesize, keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}, stringstyle=\color{red!60!black}, frame=single, framerule=0.3pt,
+  rulecolor=\color{black!30}, backgroundcolor=\color{black!3}, columns=fullflexible, keepspaces=true,
+  numbers=left, numberstyle=\tiny\color{black!50}, xleftmargin=1.6em, showstringspaces=false}
+\renewcommand{\lstlistingname}{Listato}
+\captionsetup{font=small, labelfont=bf}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.75}
+
+\title{Variational Autoencoder su CelebA\\con kernel CUDA custom in Numba}
+\author{Massimiliano Capparuccia\\[2pt]\small GPU Computing --- Università degli Studi di Milano}
+\date{10 dicembre 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent In questo progetto ho implementato da zero un Variational Autoencoder convoluzionale per i volti di CelebA. Due sue parti sono riscritte come kernel CUDA in Numba: il reparameterization trick, con il rumore generato direttamente nel kernel, e la loss, calcolata con una riduzione parallela. La versione Numba è confrontata con quella PyTorch standard per tempo, banda di memoria e memoria occupata. La loss Numba è fino a \val{ops.loss.gpux.1024} volte più veloce sulla GPU e usa metà della memoria. Sul training completo il guadagno è però di pochi punti percentuali (\val{step.1024.speedup} con batch 1024), perché il tempo è dominato dalle convoluzioni. Il limite principale di Numba è il costo di lancio dei kernel da Python.
+\end{abstract}
+
+\section{Introduzione}
+In PyTorch operazioni come il reparameterization trick o la loss di un VAE vengono eseguite come sequenze di operazioni elementari. Ognuna lancia un kernel, legge e scrive tutto il tensore e alloca un risultato intermedio. Sono operazioni con pochi calcoli per byte, quindi il loro costo dipende soprattutto dagli accessi in memoria e dal numero di lanci. L'idea del progetto è scrivere un kernel unico per ciascuna operazione, in Numba~\cite{numba}, e vedere quanto si guadagna.
+
+Le operazioni scelte sono due. Nel reparameterization trick il rumore gaussiano viene generato dentro il kernel con il generatore Philox e ricalcolato nel backward invece di essere salvato. Per la loss (BCE + KL) ho confrontato tre modi di fare la riduzione. Entrambe sono integrate in PyTorch~\cite{pytorch} come \texttt{torch.autograd.Function}. Tutto il codice è nel notebook \texttt{vae\_numba.ipynb}, che genera anche figure e numeri di questa relazione.
+
+\section{Modello e loss}
+L'encoder produce media $\mu$ e log-varianza $\ell=\log\sigma^2$ di una gaussiana $q(z\mid x)$~\cite{kingma}. Il campione latente si ottiene con il reparameterization trick
+\begin{equation}
+  z=\mu+e^{\ell/2}\odot\epsilon,\qquad \epsilon\sim\mathcal N(0,I),
+\end{equation}
+che rende $z$ derivabile: se $g=\partial\mathcal L/\partial z$, allora $\partial\mathcal L/\partial\mu=g$ e $\partial\mathcal L/\partial\ell=\tfrac12\,g\,e^{\ell/2}\epsilon$. Il decoder restituisce i logits $l$ dei pixel. La loss è
+\begin{equation}
+  \mathcal L=\sum_{i}\Big[\max(l_i,0)-l_i x_i+\log\big(1+e^{-|l_i|}\big)\Big]-\frac12\sum_{j}\Big(1+\ell_j-\mu_j^2-e^{\ell_j}\Big),
+\end{equation}
+cioè la BCE in forma stabile più la divergenza KL dal prior $\mathcal N(0,I)$. I gradienti sono elementwise: $\sigma(l_i)-x_i$, $\mu_j$ e $\tfrac12(e^{\ell_j}-1)$.
+
+Le immagini di CelebA~\cite{celeba} sono ritagliate al centro ($148\times148$) e ridotte a $64\times64$, con lo split ufficiale (162\,770 immagini di training e 19\,962 di test). L'encoder ha 4 convoluzioni con stride 2 (da 32 a 256 canali, con BatchNorm e LeakyReLU) e due layer lineari per $\mu$ e $\ell$, con dimensione latente 128. Il decoder è speculare. In tutto il modello ha \val{params}\,M di parametri. Il dataset resta nella memoria della GPU come \texttt{uint8}, così i tempi non dipendono dal caricamento dei dati.
+
+\section{Kernel Numba}
+\subsection{Collegamento con PyTorch}
+\label{sec:ponte}
+I tensori PyTorch passano a Numba senza copie, tramite la \texttt{\_\_cuda\_array\_interface\_\_}, e i kernel sono lanciati sullo stesso stream di PyTorch. Gli output sono sempre allocati da PyTorch, così anche la memoria usata dai kernel viene contata da \texttt{torch.cuda.max\_memory\_allocated}. Ogni operazione è una \texttt{autograd.Function} con forward e backward scritti a mano.
+
+Un problema è emerso subito: ogni lancio passa da Python e, nella versione più semplice, costa più del kernel stesso. Per ridurlo ho messo in cache le viste Numba dei tensori (con chiave puntatore, numero di elementi e tipo) e l'oggetto stream. Inoltre uso \texttt{Dispatcher.specialize}, che evita a Numba di ricavare i tipi degli argomenti a ogni chiamata. L'effetto di queste modifiche è misurato nella Sezione~\ref{sec:lancio}.
+
+\subsection{Reparameterization trick}
+Invece di generare $\epsilon$ con \texttt{randn} e salvarlo per il backward, lo genero dentro il kernel con Philox4x32-10~\cite{philox}, lo stesso generatore usato da cuRAND e da PyTorch. Philox è contatore-based: dati un contatore e una chiave restituisce 4 interi casuali a 32 bit, senza nessuno stato da aggiornare. Ogni thread usa come contatore il proprio indice e un offset che cresce a ogni chiamata, e come chiave il seed. Con Box--Muller~\cite{boxmuller} i 4 interi diventano 4 normali, usate per gli elementi $g$, $g+G$, $g+2G$ e $g+3G$, con $G=\lceil m/4\rceil$, in modo che thread vicini accedano a indirizzi vicini.
+
+Il vantaggio è nel backward: con lo stesso seed e lo stesso offset il kernel rigenera esattamente gli stessi $\epsilon$, quindi non serve salvarli. Per il backward resta in memoria solo $\ell$, e il forward fa un solo lancio. In cambio bisogna ricalcolare Philox, ma il kernel è comunque limitato dalla memoria.
+
+Un dettaglio da non sottovalutare in Numba è il tipo delle costanti. Un letterale come \texttt{0.5} è un float64 e trasforma in float64 tutto il calcolo, che sulle GeForce è 64 volte più lento. Per questo le costanti dei kernel sono scritte esplicitamente come float32, o come interi senza segno nel caso di Philox.
+
+\subsection{Loss e riduzione}
+Il forward della loss è una riduzione: bisogna sommare un termine per ogni pixel e per ogni componente latente. Ho provato tre versioni:
+\begin{itemize}
+  \item \textbf{R0}: ogni thread somma il suo termine al risultato con \texttt{atomic.add};
+  \item \textbf{R1}: riduzione ad albero in shared memory~\cite{harris} e un solo atomic per blocco;
+  \item \textbf{R2}, usata nel training: ogni thread somma molti termini con un ciclo grid-stride, ogni warp riduce i propri valori con \texttt{shfl\_down\_sync}~\cite{luitjens}, ogni blocco scrive la sua somma parziale e l'ultimo blocco che finisce somma tutti i parziali.
+\end{itemize}
+Per capire quale blocco è l'ultimo, ogni blocco incrementa un contatore atomico dopo un \texttt{threadfence}, come nell'esempio della guida CUDA~\cite{cudaguide} (Listato~\ref{lst:r2}). In questo modo R2 fa tutto in un lancio e il risultato è deterministico, perché l'ordine delle somme non dipende da quale blocco finisce prima. Il backward è un unico kernel elementwise che calcola i tre gradienti.
+
+\begin{lstlisting}[caption={Parte finale della riduzione R2: l'ultimo blocco somma i parziali.}, label=lst:r2, float=t]
+    acc = block_sum(acc, ws)                 # shuffle nel warp + shared + shuffle
+    if tid == 0:
+        partials[cuda.blockIdx.x] = acc
+        cuda.threadfence()                   # parziale visibile prima del biglietto
+        ticket = cuda.atomic.add(counter, 0, 1)
+        is_last[0] = 1 if ticket == cuda.gridDim.x - 1 else 0
+    cuda.syncthreads()
+    if is_last[0] == 1:                      # solo l'ultimo blocco
+        acc = ZERO
+        for b in range(tid, cuda.gridDim.x, cuda.blockDim.x):
+            acc += cuda.atomic.add(partials, b, ZERO)   # lettura in L2
+        acc = block_sum(acc, ws)
+        if tid == 0:
+            out[0] = acc
+            counter[0] = 0                   # pronto per il lancio successivo
+\end{lstlisting}
+
+\section{Risultati}
+Gli esperimenti sono stati eseguiti su una \val{gpu} (compute capability \val{cc}, \val{sm} SM, \val{l2}\,MB di L2), con PyTorch \val{torch} e numba-cuda \val{numba}. La banda teorica della memoria è \val{bw.peak}\,GB/s; con una copia ne ho misurati \val{bw.copy}. Per ogni operazione ho misurato separatamente due tempi:
+\begin{itemize}
+  \item il tempo GPU dei kernel, con \texttt{torch.profiler};
+  \item il tempo per chiamata, con CUDA events, che comprende anche il lavoro della CPU per lanciare i kernel.
+\end{itemize}
+Su tensori piccoli i due numeri sono molto diversi. La banda utile è il numero minimo di byte da leggere e scrivere diviso per il tempo GPU.
+
+\subsection{Correttezza}
+Con gli stessi $\epsilon$ le due versioni danno gli stessi risultati: l'errore relativo rispetto a PyTorch è inferiore a $10^{-7}$ sia sulla loss sia sui gradienti, e il reparameterization trick passa il \texttt{gradcheck} in float64. Per il generatore ho controllato due cose:
+\begin{itemize}
+  \item che riproduca i vettori di test ufficiali di Philox;
+  \item che $2^{24}$ campioni abbiano media e varianza di una normale standard (\val{rng.mean} e \val{rng.var}, contro 0 e 1 attesi).
+\end{itemize}
+
+\subsection{Configurazione della griglia}
+Ho provato i kernel con blocchi da 32 a 1024 thread e, per quelli grid-stride, con diversi numeri di blocchi per SM (Figura~\ref{fig:grid}). La dimensione del blocco conta poco: da 64 thread in su la banda è la stessa. Conta di più quanti thread sono attivi su ogni SM. Il backward della loss, che scrive tre tensori, ha bisogno di almeno 1024 thread per SM per saturare la memoria. Alla fine ho scelto \val{grid.tpb} thread per blocco e \val{grid.bps} blocchi per SM, cioè esattamente i blocchi che un SM può tenere residenti (occupancy del 100\%). Il kernel che usa più registri, il forward della loss, ne usa \val{grid.regs.lossfwd}, che è proprio il massimo compatibile con l'occupancy piena.
+
+\begin{figure}[!htbp]
+  \centering\figura{grid_blocks.pdf}{0.72\linewidth}
+  \caption{Banda utile dei due kernel grid-stride della loss al variare dei blocchi per SM. La linea grigia è la banda misurata con una copia.}
+  \label{fig:grid}
+\end{figure}
+
+\subsection{Costo di lancio}
+\label{sec:lancio}
+La Figura~\ref{fig:launch} mostra quanto costa lanciare un kernel Numba dalla CPU. Con il collegamento più semplice un lancio costa \val{launch.naive}\,µs; con le modifiche della Sezione~\ref{sec:ponte} scende a \val{launch.cached}\,µs. La parte più grande del guadagno viene dalla cache delle viste, mentre \texttt{specialize} da solo fa risparmiare pochi µs. Anche così un lancio Numba costa più dell'intero forward PyTorch del reparameterization trick (\val{launch.torchfwd}\,µs) e molto più di una singola operazione PyTorch (\val{launch.torchop}\,µs), perché il dispatch di PyTorch è in C++ mentre quello di Numba è in Python.
+
+\begin{figure}[!htbp]
+  \centering\figura{launch.pdf}{0.72\linewidth}
+  \caption{Costo CPU di un lancio: Numba con le diverse versioni del collegamento e, per confronto, PyTorch.}
+  \label{fig:launch}
+\end{figure}
+
+\subsection{Le due operazioni}
+La Tabella~\ref{tab:ops} confronta forward e backward delle due operazioni con batch 128 e 1024.
+
+La loss è il caso in cui la versione Numba funziona meglio. Lancia 3 kernel invece di 27, il tempo GPU è \val{ops.loss.gpux.128} volte più basso con batch 128 e \val{ops.loss.gpux.1024} volte con batch 1024, e la memoria di picco si dimezza. È più veloce anche nel tempo per chiamata, perché PyTorch deve lanciare molti più kernel. La Figura~\ref{fig:bw} mostra la banda utile. La versione Numba legge e scrive ogni dato una sola volta, e per batch grandi arriva a \val{ops.loss.numba.1024.gbs}\,GB/s, circa il 90\% della banda teorica, contro \val{ops.loss.torch.1024.gbs}\,GB/s di PyTorch. Per batch piccoli supera addirittura la banda teorica: i dati stanno nei \val{l2}\,MB di cache L2 e fra forward e backward vengono riletti dalla cache.
+
+Il reparameterization trick invece lavora su tensori piccoli ($B\times128$), e il suo tempo per chiamata dipende solo dal costo dei lanci. La versione Numba è più veloce sulla GPU (\val{ops.reparam.gpux.1024} volte), ma più lenta per chiamata (\val{ops.reparam.numba.128.wall} contro \val{ops.reparam.torch.128.wall}\,ms). In compenso non salva $\epsilon$ e $\sigma$ per il backward e dimezza la memoria.
+
+\begin{table}[!htbp]
+  \centering\small
+  \caption{Forward + backward delle due operazioni: kernel lanciati, tempo per chiamata, tempo GPU, banda utile, memoria extra di picco, memoria salvata per il backward e numero di allocazioni.}
+  \label{tab:ops}
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{llrrrrrrr}
+    \toprule
+    Operazione & Versione & Kernel & ms/chiam. & ms GPU & GB/s & MB picco & MB salvati & Alloc. \\
+    \midrule
+    \righe{tab_ops.tex}{9}
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering\figura{bandwidth.pdf}{0.55\linewidth}
+  \caption{Banda utile della loss (forward + backward). Le linee orizzontali sono la banda teorica e quella misurata con una copia; la linea verticale indica il batch oltre il quale logits e immagini non stanno più nella cache L2.}
+  \label{fig:bw}
+\end{figure}
+
+\subsection{Riduzioni}
+La Tabella~\ref{tab:red} confronta le tre riduzioni sul forward della loss con batch 2048, cioè 25 milioni di termini.
+\begin{itemize}
+  \item \textbf{R0} è \val{red.r0r2.2048} volte più lenta di R2, perché gli atomic sullo stesso indirizzo vengono eseguiti uno alla volta. Ha anche un errore relativo di \val{red.R0.2048.err}: sommare milioni di float32 uno dopo l'altro accumula errori di arrotondamento.
+  \item \textbf{R1 e R2} sono entrambe limitate dalla banda di memoria e hanno tempi simili. R1 però non è deterministica, perché somma i blocchi con gli atomic, e ha un errore più alto.
+  \item \textbf{R2} è deterministica e ha la stessa precisione di PyTorch, e impiega \val{red.R2.2048.gpu}\,ms contro \val{red.torch.2048.gpu}\,ms del forward PyTorch.
+\end{itemize}
+
+\begin{table}[!htbp]
+  \centering\small
+  \caption{Forward della loss con batch 2048: kernel, tempo GPU, banda utile, errore relativo rispetto alla somma in float64 e determinismo su 10 esecuzioni.}
+  \label{tab:red}
+  \begin{tabular}{lrrrrc}
+    \toprule
+    Riduzione & Kernel & ms GPU & GB/s & Errore & Deterministica \\
+    \midrule
+    \righe{tab_reductions.tex}{6}
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Training completo}
+Nel training le due operazioni pesano poco. Nella versione PyTorch occupano il \val{step.128.f} del tempo di uno step con batch 128 e il \val{step.1024.f} con batch 1024; il resto sono soprattutto convoluzioni. Per la legge di Amdahl~\cite{amdahl} anche un kernel molto più veloce dà quindi un guadagno piccolo.
+
+La Figura~\ref{fig:step} confronta il guadagno misurato con quello previsto. Da batch 128 in su i due valori quasi coincidono: \val{step.128.speedup} con batch 128 e \val{step.1024.speedup} con batch 1024. Con batch 64 la versione Numba è invece leggermente più lenta. Lì lo step è così breve che conta il tempo della CPU, e le \texttt{autograd.Function} scritte in Python costano più delle operazioni native.
+
+\begin{figure}[!htbp]
+  \centering\figura{step.pdf}{0.95\linewidth}
+  \caption{Step di training al variare del batch: tempo per step, guadagno della versione Numba (misurato e previsto con la legge di Amdahl) e picco di memoria.}
+  \label{fig:step}
+\end{figure}
+
+Ho poi addestrato le due versioni per \val{epochs} epoche con batch \val{batch} e Adam, partendo dagli stessi pesi. Le curve di loss sono praticamente sovrapposte (Figura~\ref{fig:train}). La loss di test finale è la stessa: \val{train.torch.test} con PyTorch e \val{train.numba.test} con Numba. Un'epoca dura \val{train.torch.epoch}\,s con PyTorch e \val{train.numba.epoch}\,s con Numba. Ricostruzioni e volti generati (Figura~\ref{fig:samples}) sono sfocati, come è normale per un VAE di queste dimensioni.
+
+\begin{figure}[!htbp]
+  \centering\figura{train.pdf}{0.85\linewidth}
+  \caption{Loss di training per immagine (media mobile su 200 step) e loss di test alla fine di ogni epoca.}
+  \label{fig:train}
+\end{figure}
+
+\begin{figure}[!htbp]
+  \centering
+  \figura{samples.png}{0.62\linewidth}
+  \caption{Immagini di test (prima riga), ricostruzioni (seconda riga) e volti generati (ultime due righe), con il modello addestrato con i kernel Numba.}
+  \label{fig:samples}
+\end{figure}
+
+\section{Conclusioni}
+A livello di singola operazione la versione Numba funziona bene. La loss lancia molti meno kernel, usa quasi tutta la banda di memoria, è fino a 4 volte più veloce e dimezza la memoria. Il reparameterization trick con Philox non deve salvare il rumore per il backward. Sul training completo il guadagno resta invece di pochi punti percentuali, per due motivi:
+\begin{itemize}
+  \item queste operazioni sono una piccola parte dello step;
+  \item lanciare i kernel da Python ha un costo che, con tensori piccoli, supera il tempo del kernel.
+\end{itemize}
+Le riduzioni dicono che: gli atomic su un solo indirizzo sono lenti e imprecisi, mentre la riduzione con warp shuffle è veloce e, con la somma finale fatta dall'ultimo blocco, anche deterministica.
+
+Come sviluppi si potrebbe eliminare il costo dei lanci catturando lo step in un CUDA Graph, oppure confrontare i kernel con quelli generati da \texttt{torch.compile}.
+
+{\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1pt}
+\bibitem{kingma} D.~P.~Kingma, M.~Welling. \emph{Auto-Encoding Variational Bayes}. ICLR, 2014.
+\bibitem{celeba} Z.~Liu, P.~Luo, X.~Wang, X.~Tang. \emph{Deep Learning Face Attributes in the Wild}. ICCV, 2015.
+\bibitem{philox} J.~K.~Salmon, M.~A.~Moraes, R.~O.~Dror, D.~E.~Shaw. \emph{Parallel Random Numbers: As Easy as 1, 2, 3}. SC'11, 2011.
+\bibitem{boxmuller} G.~E.~P.~Box, M.~E.~Muller. \emph{A Note on the Generation of Random Normal Deviates}. Annals of Mathematical Statistics 29(2), 1958.
+\bibitem{harris} M.~Harris. \emph{Optimizing Parallel Reduction in CUDA}. NVIDIA Developer Technology, 2007.
+\bibitem{luitjens} J.~Luitjens. \emph{Faster Parallel Reductions on Kepler}. NVIDIA Technical Blog, 2014.
+\bibitem{cudaguide} NVIDIA. \emph{CUDA C++ Programming Guide}, sezione \emph{Memory Fence Functions}.
+\bibitem{amdahl} G.~M.~Amdahl. \emph{Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities}. AFIPS Spring Joint Computer Conference, 1967.
+\bibitem{numba} S.~K.~Lam, A.~Pitrou, S.~Seibert. \emph{Numba: A LLVM-based Python JIT Compiler}. LLVM-HPC Workshop, 2015.
+\bibitem{pytorch} A.~Paszke et al. \emph{PyTorch: An Imperative Style, High-Performance Deep Learning Library}. NeurIPS, 2019.
+\end{thebibliography}
+}
+
+\end{document}
